@@ -1,8 +1,8 @@
 [package]
 name = "driver115"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Pure Rust client for 115.com: file listing, share snapshot/receive, offline tasks, QR login, rapid upload (115 cipher port)"
+description = "Pure Rust client for 115.com: file listing, download URLs, share snapshot/receive, offline tasks, QR login, rapid upload (115 cipher port)"
 license = "MIT"
 repository = "https://github.com/dydydd/driver115"
 
@@ -21,3 +21,4 @@ cbc = { version = "0.1", features = ["block-padding"] }
 lz4_flex = "0.11"
 crc32fast = "1"
 tracing = "0.1"
+num-bigint = "0.5.1"

@@ -1250,3 +1250,251 @@ pub async fn upload_file(
         "response": v,
     }))
 }
+
+// ---------------------------------------------------------------------------
+// 列文件 / 按路径找文件 / 取下载直链
+// ---------------------------------------------------------------------------
+
+/// 115 里的一个条目: 目录或文件。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Item115 {
+    pub id: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// 文件的 pickcode; 目录没有。
+    pub pickcode: Option<String>,
+}
+
+impl Item115 {
+    fn parse(entry: &Value) -> Option<Self> {
+        let name = entry.get("n").or_else(|| entry.get("name"))?.as_str()?.to_string();
+        let text = |key: &str| {
+            entry.get(key).and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => n.as_i64().map(|n| n.to_string()),
+                _ => None,
+            })
+        };
+        let fid = text("fid");
+        let cid = text("cid");
+        let is_dir = fid.is_none() || fid.as_deref() == Some("0");
+        let id = if is_dir { cid.or_else(|| text("id"))? } else { fid? };
+        let size = entry.get("s").and_then(Value::as_u64).unwrap_or(0);
+        let pickcode = entry
+            .get("pc")
+            .or_else(|| entry.get("pick_code"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Some(Self { id, name, is_dir, size, pickcode })
+    }
+}
+
+/// 列某个目录里的全部条目(目录在前、文件也在), `cid="0"` 是根。
+///
+/// 与 [`list_dirs`] 的区别: 这里要的是文件, 因为播放要的是 pickcode。
+pub async fn list_files(st: &Client, cid: &str) -> Result<Vec<Item115>, String> {
+    let ck = cookie(st)?;
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let mut last_err = String::from("no attempt");
+        let mut page: Option<(Vec<Item115>, usize)> = None;
+        for base in ["https://webapi.115.com", "https://proapi.115.com"] {
+            let resp = st
+                .http
+                .get(format!("{base}/files"))
+                .header("Cookie", &ck)
+                .header("User-Agent", UA)
+                .header("Referer", "https://115.com/")
+                .header("Accept", "application/json, text/plain, */*")
+                .query(&[
+                    ("aid", "1"),
+                    ("cid", cid),
+                    ("o", "user_ptime"),
+                    ("asc", "0"),
+                    ("offset", &offset.to_string()),
+                    ("show_dir", "1"),
+                    ("limit", "1000"),
+                    ("snap", "0"),
+                    ("natsort", "1"),
+                    ("format", "json"),
+                    ("cur", "0"),
+                ])
+                .send()
+                .await;
+            let body = match resp {
+                Ok(r) => r.text().await.unwrap_or_default(),
+                Err(e) => {
+                    last_err = format!("{base}: {e}");
+                    continue;
+                }
+            };
+            let v: Value = match serde_json::from_str(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("{base} 返回非 JSON({e}): {}", head(&body));
+                    continue;
+                }
+            };
+            if v.get("state").and_then(Value::as_bool) == Some(false) {
+                last_err = format!("{base}: 115 拒绝列目录: {}", head(&body));
+                continue;
+            }
+            let data = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+            let items: Vec<Item115> = data.iter().filter_map(Item115::parse).collect();
+            let total = v.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            page = Some((items, total));
+            break;
+        }
+        let Some((items, total)) = page else {
+            return Err(last_err);
+        };
+        let received = items.len();
+        out.extend(items);
+        offset += received;
+        if offset >= total {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// 按路径找一个条目, `/` 分段, 例如 `/媒体库/电影/片.mkv`。
+pub async fn resolve_path(st: &Client, path: &str) -> Result<Item115, String> {
+    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("路径是空的".into());
+    }
+    let name = parts.pop().unwrap_or_default();
+    let mut cid = "0".to_string();
+    for part in parts {
+        let items = list_files(st, &cid).await?;
+        cid = items
+            .iter()
+            .find(|item| item.is_dir && item.name == part)
+            .map(|item| item.id.clone())
+            .ok_or_else(|| format!("115 里没有目录 {part:?} (在 {cid} 下)"))?;
+    }
+    let items = list_files(st, &cid).await?;
+    items
+        .into_iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| format!("115 里没有 {name:?}"))
+}
+
+/// 取一个文件的下载直链。
+///
+/// 115 把直链绑在请求它的 User-Agent 上 (`f=1`), 所以换链时用的 UA 必须和真正
+/// 下载时一致; 传 `None` 用客户端自己的 UA。链接还会过期, 别缓存太久。
+pub async fn download_url(st: &Client, pickcode: &str, ua: Option<&str>) -> Result<String, String> {
+    let ck = cookie(st)?;
+    let ua = ua.unwrap_or(UA);
+
+    // 网页接口: 不用封包, 多数文件够用。
+    let resp = st
+        .http
+        .get("https://webapi.115.com/files/download")
+        .header("Cookie", &ck)
+        .header("User-Agent", ua)
+        .header("Referer", "https://115.com/")
+        .query(&[("pickcode", pickcode)])
+        .send()
+        .await;
+    if let Ok(r) = resp {
+        let body = r.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            if v.get("state").and_then(Value::as_bool) != Some(false) {
+                if let Some(url) = find_url(&v) {
+                    return Ok(url);
+                }
+            }
+        }
+    }
+
+    // 客户端接口: 同样的请求, 请求体封起来。
+    let body = serde_json::to_string(&json!({ "pickcode": pickcode })).map_err(|e| e.to_string())?;
+    let sealed = crate::cipher::rsa_encrypt(body.as_bytes());
+    let resp = st
+        .http
+        .post("https://proapi.115.com/app/chrome/downurl")
+        .header("Cookie", &ck)
+        .header("User-Agent", ua)
+        .header("Referer", "https://115.com/")
+        .form(&[("data", sealed)])
+        .send()
+        .await
+        .map_err(|e| format!("115 downurl 请求失败: {e}"))?;
+    let body = resp.text().await.unwrap_or_default();
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("115 downurl 返回非 JSON({e}): {}", head(&body)))?;
+    if let Some(sealed) = v.get("data").and_then(Value::as_str) {
+        let plain = crate::cipher::rsa_decrypt(sealed)?;
+        let opened: Value = serde_json::from_slice(&plain)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&plain).into_owned()));
+        return find_url(&opened)
+            .ok_or_else(|| format!("115 downurl 里没有直链: {}", head(&String::from_utf8_lossy(&plain))));
+    }
+    find_url(&v).ok_or_else(|| format!("115 downurl 拒绝了: {}", head(&body)))
+}
+
+/// 从各种形状的答案里挖出那个 http 地址。
+fn find_url(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if text.starts_with("http://") || text.starts_with("https://") => {
+            Some(text.clone())
+        }
+        Value::Array(items) => items.iter().find_map(find_url),
+        Value::Object(map) => {
+            for key in ["file_url", "url", "download_url"] {
+                if let Some(found) = map.get(key).and_then(find_url) {
+                    return Some(found);
+                }
+            }
+            map.values().find_map(find_url)
+        }
+        _ => None,
+    }
+}
+
+fn head(text: &str) -> String {
+    text.chars().take(200).collect::<String>().replace('\n', " ")
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn 条目按字段解析() {
+        let file: Value = serde_json::from_str(
+            r#"{"n":"片.mkv","fid":123,"cid":"456","pc":"abcdef","s":7044813244}"#,
+        )
+        .unwrap();
+        let item = Item115::parse(&file).unwrap();
+        assert!(!item.is_dir);
+        assert_eq!(item.id, "123");
+        assert_eq!(item.name, "片.mkv");
+        assert_eq!(item.pickcode.as_deref(), Some("abcdef"));
+        assert_eq!(item.size, 7044813244);
+
+        let dir: Value =
+            serde_json::from_str(r#"{"n":"电影","cid":"789","fid":0}"#).unwrap();
+        let item = Item115::parse(&dir).unwrap();
+        assert!(item.is_dir);
+        assert_eq!(item.id, "789");
+        assert!(item.pickcode.is_none());
+    }
+
+    #[test]
+    fn 直链从各种形状里挖出来() {
+        let flat: Value = serde_json::from_str(r#"{"file_url":"https://cdn/x.mkv"}"#).unwrap();
+        assert_eq!(find_url(&flat).as_deref(), Some("https://cdn/x.mkv"));
+        let nested: Value = serde_json::from_str(
+            r#"{"123":{"file_name":"x.mkv","url":{"url":"https://cdn/y.mkv?t=1"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(find_url(&nested).as_deref(), Some("https://cdn/y.mkv?t=1"));
+        assert!(find_url(&json!({"state": false})).is_none());
+    }
+}

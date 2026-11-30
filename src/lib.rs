@@ -8,10 +8,12 @@
 //! - 离线下载添加 / 任务列表 / 删除 / 文件夹列表
 //! - 批量移动 / 删除
 //! - 扫码登录(申请二维码 + 轮询 + SSO 换 cookie)
+//! - 列文件 / 按路径找文件 / 取下载直链
 //! - **秒传/普通上传**: sig/token/k_ec 签名 + AES-128-CBC + CRC32 + LZ4 + OSS 回调
 //!
 //! 所有请求使用 cookie 鉴权, 不需要 OAuth App。
 
+pub mod cipher;
 pub mod client;
 pub mod compat;
 pub mod driver;
@@ -20,5 +22,6 @@ pub mod error;
 pub mod types;
 
 pub use client::Client;
+pub use driver::Item115;
 pub use open::{OpenClient, OpenCreds};
 pub use error::{Error, Result};

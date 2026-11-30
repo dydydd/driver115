@@ -9,6 +9,9 @@
 | 功能 | 说明 |
 |---|---|
 | 列目录 | `proapi` 优先、`webapi` 兜底，`cid="0"` 为根目录 |
+| 列文件 | `list_files` 连文件一起列（含大小、pickcode） |
+| 按路径找文件 | `resolve_path("/媒体库/电影/片.mkv")` → 条目 |
+| **下载直链** | `download_url(pickcode, ua)`：`webapi` 直连，不行再走 `proapi` 的封包接口 |
 | 网盘内搜索 | `webapi/files/search` |
 | 分享 | 解析分享链接、快照、转存（`webapi/share/snap` / `share/receive`） |
 | 离线下载 | 添加任务（lixian 接口）、任务列表、删除、目标文件夹 |
@@ -39,7 +42,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-更完整的调用示例见 `examples/list.rs`。
+取直链也一样，`ua` 会绑到链上，传 `None` 用客户端自己的：
+
+```rust
+let item = driver115::driver::resolve_path(&client, "/媒体库/电影/片.mkv").await?;
+let url = driver115::driver::download_url(&client, item.pickcode.as_deref().unwrap(), None).await?;
+println!("{url}");
+```
+
+更完整的调用示例见 `examples/list.rs`、`examples/download.rs`。
 
 ## 上传流程说明
 
@@ -56,6 +67,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 115 的 `callback` 字段本身就是 base64 字符串，再编码一次会被 OSS 拒绝
 - 签名用的 `userid` 必须是 cookie 里 `UID=数字_xxx` 的**纯数字前缀**
 - 响应里只有前 N 字节是 AES 密文，需宽松去 PKCS7 填充
+
+## 下载直链的封包
+
+`proapi.115.com/app/chrome/downurl` 收 `{"data": base64(密文)}`、也按同样的形状回一份，
+用的是官方客户端内置的那对密钥，两个方向都用公钥指数，所以同样的明文总是同样的密文。
+`src/cipher.rs` 是这一步的移植，`rsa_encrypt` / `rsa_decrypt` 都带测试（含一条与官方
+客户端比对过的已知向量）。
 
 ## 加密实现
 
