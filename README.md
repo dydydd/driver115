@@ -109,9 +109,22 @@ driver::offline_downpath(&client, 1150).await?;                    // 默认保�
 `stat` 取值：<=0 全部、1-9 已失败、10-11 已完成、12 进行中。
 
 `offline_quota` 返回 `{"quota": {quota, total}, "packages": {packages: [...]}}`，
-`quota`/`total` 就是当前云下载可用配额与总量。`recyclebin_list` 的 `rb_pass=1`
-表示该账号设置过安全密钥，`recyclebin_clean` / `recyclebin_clear_all` 必须传它，
-否则 115 会拒绝。
+`quota`/`total` 就是当前云下载可用配额与总量。
+
+回收站的实际用法（已用真实账号验证）：
+
+```rust
+let rb = driver::recyclebin_list(&client, 7, 0, 50).await?;
+// 条目字段: {cid, dtime, file_name, file_size, id, parent_name, status, type}
+// 这里的 id 就是 revert / clean 要传的 rid
+let rid = rb["data"][0]["id"].as_str().unwrap_or_default();
+driver::recyclebin_revert(&client, &[rid]).await?;            // 还原
+driver::recyclebin_clean(&client, &[rid], "159357").await?;   // 彻底删除，密码是 115 安全密钥
+```
+
+两个实测踩到的坑：`delete_files` 之后立刻 `recyclebin_revert` 会返回
+「还原操作尚未执行完成，请稍后再试」，隔几秒再操作；`recyclebin_clean` 的密码是账号的
+115 安全密钥（6 位数字），跟登录密码不是一回事。
 
 ## 代码结构
 
