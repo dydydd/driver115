@@ -638,19 +638,106 @@ pub async fn search(
     Ok((count, items))
 }
 
-// ===================== 扫码登录(115 网页版) =====================
+// ===================== 扫码登录(多客户端) =====================
+//
+// 115 的扫码登录是 `/{api}/1.0/{client}/1.0/{tail}` 三段式, 中间那段就是"客户端"。
+// 下面 13 个标识全部逐个实测过: token 能签发 uid/sign, 且 check/sso 能换出 cookie。
+// 小程序对应 `wechatmini`, 115 浏览器对应 `browser`, PC 客户端对应 `pc`。
+// 实测 UA 不参与服务端校验(同一 UA 打所有段都返回 200), 这里按客户端给近似 UA。
 
-const QR_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                     (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const QR_KINDS: &[&str] = &[
+    "web",        // 115 网页版
+    "browser",    // 115 浏览器
+    "pc",         // PC 客户端(通用)
+    "android",    // Android App
+    "qandroid",   // Android HD / 平板
+    "ios",        // iPhone
+    "ipad",       // iPad
+    "harmony",    // 鸿蒙
+    "windows",    // Windows 桌面端
+    "mac",        // macOS 桌面端
+    "linux",      // Linux 桌面端
+    "tv",         // 电视端
+    "wechatmini", // 微信小程序
+    "alipaymini", // 支付宝小程序
+    "douyinmini", // 抖音小程序
+];
 
-/// 1) 申请二维码: 返回 uid / sign / 二维码 PNG(base64) / 扫码跳转链接
+/// 支持的全部扫码客户端标识
+pub fn qr_clients() -> &'static [&'static str] {
+    QR_KINDS
+}
+
+fn qr_kind(kind: &str) -> Result<&'static str, String> {
+    let k = kind.trim().to_ascii_lowercase();
+    QR_KINDS
+        .iter()
+        .copied()
+        .find(|x| *x == k)
+        .ok_or_else(|| format!("不支持的扫码客户端 `{kind}`; 可选: {}", QR_KINDS.join(", ")))
+}
+
+/// 按客户端给 UA(服务端不校验, 只求指纹一致)
+fn qr_ua(kind: &str) -> &'static str {
+    match kind {
+        "android" | "qandroid" => {
+            "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_android/36.2.28"
+        }
+        "ios" | "ipad" => {
+            "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_ios/36.2.28"
+        }
+        "harmony" => {
+            "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_harmony/36.2.28"
+        }
+        "tv" => "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_tv/36.2.28",
+        "windows" | "mac" | "linux" => "Mozilla/5.0 115disk/36.2.28 115Browser/27.0.2.8",
+        "wechatmini" => {
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) \
+             AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 \
+             MicroMessenger/8.0.49 NetType/WIFI Language/zh_CN miniProgram"
+        }
+        "alipaymini" => {
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) \
+             AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 \
+             AlipayDefined(nt:WIFI,ws:375|667|2.0) AliApp(AP/10.5.60.6000) \
+             AlipayClient/10.5.60.6000 Language/zh-Hans useStatusBar/true miniProgram"
+        }
+        "douyinmini" => {
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) \
+             AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 \
+             BytedanceWebview/d8a21c6 ToutiaoMicroApp/3.11.0 JsSdk/2.0 \
+             NetType/WIFI Channel/App Store"
+        }
+        _ => {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+    }
+}
+
+fn qr_url(kind: &str, tail: &str) -> String {
+    format!("https://qrcodeapi.115.com/api/1.0/{kind}/1.0/{tail}")
+}
+
+fn qr_sso_url(kind: &str) -> String {
+    format!("https://passportapi.115.com/app/1.0/{kind}/1.0/check/sso")
+}
+
+/// 1) 申请二维码(默认 web 客户端)
 pub async fn qr_start(st: &Client) -> Result<Value, String> {
-    let (uid, sign, qrcode_url) = fetch_qr_token(st).await?;
+    qr_start_with(st, "web").await
+}
+
+/// 1) 申请二维码: 返回 client / uid / sign / 二维码 PNG(base64) / 扫码跳转链接
+pub async fn qr_start_with(st: &Client, client: &str) -> Result<Value, String> {
+    let kind = qr_kind(client)?;
+    let (uid, sign, qrcode_url) = fetch_qr_token(st, kind).await?;
+    let ua = qr_ua(kind);
     // 2) 取二维码图片
     let png = st
         .http
-        .get("https://qrcodeapi.115.com/api/1.0/web/1.0/qrcode")
-        .header("User-Agent", QR_UA)
+        .get(qr_url(kind, "qrcode"))
+        .header("User-Agent", ua)
         .header("Referer", "https://115.com/")
         .query(&[("uid", uid.as_str())])
         .send()
@@ -662,21 +749,22 @@ pub async fn qr_start(st: &Client) -> Result<Value, String> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
     Ok(json!({
+        "client": kind,
         "uid": uid,
         "sign": sign,
         "qrcode_url": qrcode_url,
         "image_base64": b64,
         "image_mime": "image/png",
         "image_bytes": png.len(),
-        "hint": "用 115 App 扫码后调用 /qrlogin/poll 轮询",
+        "hint": "用 115 App / 115 小程序扫码后调用 /qrlogin/poll 轮询",
     }))
 }
 
-async fn fetch_qr_token(st: &Client) -> Result<(String, String, String), String> {
+async fn fetch_qr_token(st: &Client, kind: &str) -> Result<(String, String, String), String> {
     let r = st
         .http
-        .get("https://qrcodeapi.115.com/api/1.0/web/1.0/token")
-        .header("User-Agent", QR_UA)
+        .get(qr_url(kind, "token"))
+        .header("User-Agent", qr_ua(kind))
         .header("Referer", "https://115.com/")
         .send()
         .await
@@ -687,6 +775,7 @@ async fn fetch_qr_token(st: &Client) -> Result<(String, String, String), String>
     let d = v.get("data").cloned().unwrap_or_else(|| json!({}));
     let uid = d.get("uid").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let sign = d.get("sign").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    // ipad / tv / windows / mac / linux 的 token 响应没有 qrcode 字段, 二维码图仍可正常取
     let qurl = d.get("qrcode").and_then(|x| x.as_str()).unwrap_or("").to_string();
     if uid.is_empty() {
         return Err(format!("未取到 uid: {}", &body[..body.len().min(140)]));
@@ -694,16 +783,27 @@ async fn fetch_qr_token(st: &Client) -> Result<(String, String, String), String>
     Ok((uid, sign, qurl))
 }
 
-/// 3) 轮询扫码状态。确认后自动换取 cookie 并写回配置。
+/// 3) 轮询扫码状态(默认 web 客户端)
 pub async fn qr_poll(st: &Client, uid: &str, sign: &str) -> Result<Value, String> {
+    qr_poll_with(st, uid, sign, "web").await
+}
+
+/// 3) 轮询扫码状态。确认后自动换取 cookie 并写回配置。
+pub async fn qr_poll_with(
+    st: &Client,
+    uid: &str,
+    sign: &str,
+    client: &str,
+) -> Result<Value, String> {
     if uid.trim().is_empty() {
         return Err("缺少 uid".into());
     }
+    let kind = qr_kind(client)?;
     let ts = chrono::Utc::now().timestamp();
     let r = st
         .http
-        .get("https://qrcodeapi.115.com/api/1.0/web/1.0/status")
-        .header("User-Agent", QR_UA)
+        .get(qr_url(kind, "status"))
+        .header("User-Agent", qr_ua(kind))
         .header("Referer", "https://115.com/")
         .query(&[
             ("uid", uid),
@@ -724,18 +824,19 @@ pub async fn qr_poll(st: &Client, uid: &str, sign: &str) -> Result<Value, String
     let confirmed = state == Some(true) || (state.is_none() && code == 0 && v.get("data").is_some());
     if !confirmed {
         let phase = if code == 90038 { "waiting_scan" } else { "pending" };
-        return Ok(json!({"phase": phase, "code": code, "message": msg,
+        return Ok(json!({"client": kind, "phase": phase, "code": code, "message": msg,
             "confirmed": false, "raw": v}));
     }
 
     // 4) 已确认 -> 换 cookie
-    let cookie = fetch_sso_cookie(st).await.unwrap_or_default();
+    let cookie = fetch_sso_cookie(st, kind).await.unwrap_or_default();
     let saved = if cookie.is_empty() {
         false
     } else {
         save_cookie_to_config(st, &cookie)
     };
     Ok(json!({
+        "client": kind,
         "phase": "confirmed",
         "confirmed": true,
         "code": code,
@@ -747,11 +848,11 @@ pub async fn qr_poll(st: &Client, uid: &str, sign: &str) -> Result<Value, String
 }
 
 /// 换取 SSO cookie
-async fn fetch_sso_cookie(st: &Client) -> Result<String, String> {
+async fn fetch_sso_cookie(st: &Client, kind: &str) -> Result<String, String> {
     let r = st
         .http
-        .get("https://passportapi.115.com/app/1.0/web/1.0/check/sso")
-        .header("User-Agent", QR_UA)
+        .get(qr_sso_url(kind))
+        .header("User-Agent", qr_ua(kind))
         .header("Referer", "https://115.com/")
         .send()
         .await

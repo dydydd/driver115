@@ -2,6 +2,7 @@
 name = "driver115"
 version = "0.2.0"
 edition = "2021"
+authors = ["dydydd <admin@lidream.cn>"]
 description = "Pure Rust client for 115.com: file listing, download URLs, share snapshot/receive, offline tasks, QR login, rapid upload (115 cipher port)"
 license = "MIT"
 repository = "https://github.com/dydydd/driver115"
