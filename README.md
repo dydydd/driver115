@@ -17,6 +17,7 @@
 | 离线下载 | 添加任务（lixian 接口）、任务列表、删除、目标文件夹 |
 | 批量操作 | 移动、删除（进回收站） |
 | 扫码登录 | 15 种客户端（含微信/支付宝/抖音小程序），二维码 PNG base64、轮询状态、POST `login/qrcode/` 换 cookie |
+| 账号信息 | `user_info()` 昵称/VIP/空间；`uid_from_cookie` / `user_id_from_cookie` 从 cookie 取 uid |
 | **秒传 / 普通上传** | 115 私有签名完整移植：`sig`/`token`/`k_ec` + AES-128-CBC + CRC32 + LZ4 + OSS 回调 |
 
 压缩包密码、分享码解析、文件大小格式化等辅助函数也都在内。
@@ -51,6 +52,20 @@ println!("{url}");
 ```
 
 更完整的调用示例见 `examples/list.rs`、`examples/download.rs`。
+
+## 账号信息
+
+```rust
+let v = driver::user_info(&client).await?;          // webapi.115.com/user/info
+println!("{} {}", v["uid"], v["data"]["user_name"]); // uid 一定存在
+
+let ck = driver::cookie(&client)?;
+let uid = driver::user_id_from_cookie(&ck);         // UID=1234567_A1_xxx -> "1234567"
+```
+
+115 的 `user/info` 把 id 放在 `data.user_id`，前端常读 `uid` / `data.uid`，
+所以 `user_info()` 会把顶层 `uid` 和 `data.uid` 一起补齐，取不到接口值时用 cookie 的 UID 数字前缀兜底。
+`check()` 也会带上 `uid` 字段。
 
 ## 扫码登录的多客户端
 

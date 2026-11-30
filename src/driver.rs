@@ -167,16 +167,96 @@ pub async fn list_dirs(st: &Client, cid: &str) -> Result<Vec<Dir115>, String> {
     Err(last_err)
 }
 
-/// 登录态自检: 能列出根目录即视为有效
+/// 登录态自检: 能列出根目录即视为有效; 同时给出 cookie 里的 uid
 pub async fn check(st: &Client) -> Value {
+    let ck = cookie(st).unwrap_or_default();
+    let uid = user_id_from_cookie(&ck);
     match list_dirs(st, "0").await {
-        Ok(list) => json!({"ok": true, "root_dirs": list.len(),
+        Ok(list) => json!({"ok": true, "uid": uid, "root_dirs": list.len(),
             "sample": list.iter().take(5).map(|d| json!({"id": d.id, "name": d.name})).collect::<Vec<_>>()}),
-        Err(e) => json!({"ok": false, "message": e}),
+        Err(e) => json!({"ok": false, "uid": uid, "message": e}),
     }
 }
 
+/// 从 cookie 串里取 UID 原始值(115 的 UID 形如 `1234567_A1_xxxxx`)
+pub fn uid_from_cookie(cookie: &str) -> Option<String> {
+    cookie
+        .split(';')
+        .filter_map(|p| p.trim().strip_prefix("UID="))
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+}
+
+/// 从 cookie 串里取纯数字 user id(115 的 uid 签名/展示都用这个数字前缀)
+pub fn user_id_from_cookie(cookie: &str) -> Option<String> {
+    let raw = uid_from_cookie(cookie)?;
+    let id: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if id.is_empty() { None } else { Some(id) }
+}
+
+/// 用户信息: 昵称 / VIP / 空间容量等。
+///
+/// 115 的 `webapi.115.com/user/info` 把 id 放在 `data.user_id` 里, 而前端常读
+/// `uid` / `data.uid`, 所以这里统一补齐: 顶层 `uid` 与 `data.uid` 一定存在,
+/// 值优先取接口返回的 user_id, 取不到就用 cookie 里的 UID 数字前缀。
+pub async fn user_info(st: &Client) -> Result<Value, String> {
+    let ck = cookie(st)?;
+    let r = st
+        .http
+        .get("https://webapi.115.com/user/info")
+        .header("Cookie", &ck)
+        .header("User-Agent", UA)
+        .header("Referer", "https://115.com/")
+        .header("Accept", "application/json, text/plain, */*")
+        .send()
+        .await
+        .map_err(|e| format!("user/info 请求失败: {e}"))?;
+    let body = r.text().await.unwrap_or_default();
+    let mut v: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("user/info 非 JSON({e}): {}", &body[..body.len().min(140)]))?;
+
+    let cookie_uid = user_id_from_cookie(&ck);
+    let api_uid = v
+        .pointer("/data/user_id")
+        .and_then(|x| {
+            if let Some(n) = x.as_u64() {
+                Some(n.to_string())
+            } else {
+                x.as_str().map(|s| s.to_string())
+            }
+        });
+    let uid = api_uid.or(cookie_uid);
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(u) = &uid {
+            obj.insert("uid".to_string(), json!(u));
+            if let Some(data) = obj.get_mut("data").and_then(|d| d.as_object_mut()) {
+                data.entry("uid".to_string()).or_insert_with(|| json!(u));
+            }
+        }
+    }
+    Ok(v)
+}
+
 // ===================== 分享: 解析 / 快照 / 转存 =====================
+
+#[cfg(test)]
+mod uid_tests {
+    use super::*;
+
+    #[test]
+    fn parses_uid_from_cookie() {
+        let ck = "UID=1234567_A1_abcdef; CID=xyz; SEID=s1; KID=k1";
+        assert_eq!(uid_from_cookie(ck).as_deref(), Some("1234567_A1_abcdef"));
+        assert_eq!(user_id_from_cookie(ck).as_deref(), Some("1234567"));
+    }
+
+    #[test]
+    fn missing_uid_is_none() {
+        assert_eq!(uid_from_cookie("CID=1; SEID=2"), None);
+        assert_eq!(user_id_from_cookie("UID=; CID=1"), None);
+        assert_eq!(user_id_from_cookie("UID=abc; CID=1"), None);
+    }
+}
 
 /// 从分享链接里解析 (share_code, receive_code)
 /// 支持 https://115.com/s/xxxx?password=yyyy 、 https://115cdn.com/s/xxxx 、
