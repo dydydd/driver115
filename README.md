@@ -16,7 +16,7 @@
 | 分享 | 解析分享链接、快照、转存（`webapi/share/snap` / `share/receive`） |
 | 离线下载 | 添加任务（lixian 接口）、任务列表、删除、目标文件夹 |
 | 批量操作 | 移动、删除（进回收站） |
-| 扫码登录 | 15 种客户端（含微信/支付宝/抖音小程序），二维码 PNG base64、轮询状态、SSO 换 cookie |
+| 扫码登录 | 15 种客户端（含微信/支付宝/抖音小程序），二维码 PNG base64、轮询状态、POST `login/qrcode/` 换 cookie |
 | **秒传 / 普通上传** | 115 私有签名完整移植：`sig`/`token`/`k_ec` + AES-128-CBC + CRC32 + LZ4 + OSS 回调 |
 
 压缩包密码、分享码解析、文件大小格式化等辅助函数也都在内。
@@ -55,7 +55,7 @@ println!("{url}");
 ## 扫码登录的多客户端
 
 115 的扫码登录接口是 `/{api}/1.0/{client}/1.0/{tail}` 三段式，中间那段就是客户端标识。
-本库支持下面 15 个，全部实测过 token 签发 + 二维码图 + status 轮询 + SSO 换 cookie：
+本库支持下面 15 个，全部实测过 token 签发 + 二维码图 + status 轮询 + `login/qrcode/` 换 cookie：
 
 ```
 web  browser  pc  android  qandroid  ios  ipad  harmony  windows  mac  linux  tv  wechatmini  alipaymini  douyinmini

@@ -641,7 +641,7 @@ pub async fn search(
 // ===================== 扫码登录(多客户端) =====================
 //
 // 115 的扫码登录是 `/{api}/1.0/{client}/1.0/{tail}` 三段式, 中间那段就是"客户端"。
-// 下面 13 个标识全部逐个实测过: token 能签发 uid/sign, 且 check/sso 能换出 cookie。
+// 下面这些标识全部逐个实测过: token 能签发 uid/sign, 且 POST login/qrcode/ 能换出 cookie。
 // 小程序对应 `wechatmini`, 115 浏览器对应 `browser`, PC 客户端对应 `pc`。
 // 实测 UA 不参与服务端校验(同一 UA 打所有段都返回 200), 这里按客户端给近似 UA。
 
@@ -717,10 +717,6 @@ fn qr_ua(kind: &str) -> &'static str {
 
 fn qr_url(kind: &str, tail: &str) -> String {
     format!("https://qrcodeapi.115.com/api/1.0/{kind}/1.0/{tail}")
-}
-
-fn qr_sso_url(kind: &str) -> String {
-    format!("https://passportapi.115.com/app/1.0/{kind}/1.0/check/sso")
 }
 
 /// 1) 申请二维码(默认 web 客户端)
@@ -828,8 +824,24 @@ pub async fn qr_poll_with(
             "confirmed": false, "raw": v}));
     }
 
-    // 4) 已确认 -> 换 cookie
-    let cookie = fetch_sso_cookie(st, kind).await.unwrap_or_default();
+    // 4) 已确认 -> 用 uid 换真正的登录 cookie
+    let mut cookie = fetch_login_cookie(st, kind, uid).await;
+    if cookie.is_err() {
+        // 个别客户端确认后账号 uid 在 data.uid 里, 换个 account 再试一次
+        if let Some(alt) = v.pointer("/data/uid").and_then(|x| x.as_str()) {
+            if !alt.is_empty() && alt != uid {
+                cookie = fetch_login_cookie(st, kind, alt).await;
+            }
+        }
+    }
+    let cookie_err = cookie.as_ref().err().cloned();
+    let cookie = cookie.unwrap_or_default();
+    let cookie_keys: Vec<String> = cookie
+        .split(';')
+        .filter_map(|p| p.split('=').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let saved = if cookie.is_empty() {
         false
     } else {
@@ -842,36 +854,91 @@ pub async fn qr_poll_with(
         "code": code,
         "cookie_len": cookie.len(),
         "cookie_saved": saved,
-        "message": if saved { "登录成功, cookie 已写入配置" } else { "已确认, 但换取 cookie 失败或未保存" },
+        "cookie_keys": cookie_keys,
+        "message": if saved {
+            "登录成功, cookie 已写入配置".to_string()
+        } else {
+            cookie_err.unwrap_or_else(|| "已确认, 但换取 cookie 失败或未保存".into())
+        },
         "raw": v,
     }))
 }
 
-/// 换取 SSO cookie
-async fn fetch_sso_cookie(st: &Client, kind: &str) -> Result<String, String> {
+/// 扫码确认后用 uid 换真正的登录 cookie。
+///
+/// 走 `POST passportapi.115.com/app/1.0/{kind}/1.0/login/qrcode/`, 表单
+/// `account=<uid>&app=<kind>`; 登录凭据(UID/CID/SEID/KID)只在这个响应的
+/// Set-Cookie 里下发。
+///
+/// 不要用 `GET .../check/sso`: 它只是"检测当前会话是否有效", 不带 cookie 打过去
+/// 只会拿到网关的 `acw_tc`, 把那个当登录 cookie 保存下来是错的。
+async fn fetch_login_cookie(st: &Client, kind: &str, uid: &str) -> Result<String, String> {
     let r = st
         .http
-        .get(qr_sso_url(kind))
+        .post(format!(
+            "https://passportapi.115.com/app/1.0/{kind}/1.0/login/qrcode/"
+        ))
         .header("User-Agent", qr_ua(kind))
         .header("Referer", "https://115.com/")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!("account={uid}&app={kind}"))
         .send()
         .await
-        .map_err(|e| format!("SSO 请求失败: {e}"))?;
+        .map_err(|e| format!("扫码换 cookie 请求失败: {e}"))?;
+
+    // 响应里混着网关 cookie(acw_tc / USERSESSIONID), 只挑登录凭据
+    const LOGIN_KEYS: &[&str] = &["UID", "CID", "SEID", "KID"];
     let mut parts: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for (k, v) in r.headers().iter() {
-        if k.as_str().eq_ignore_ascii_case("set-cookie") {
-            if let Ok(s) = v.to_str() {
-                let kv = s.split(';').next().unwrap_or("").trim();
-                if kv.contains('=') {
-                    parts.push(kv.to_string());
-                }
-            }
+        if !k.as_str().eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let Ok(s) = v.to_str() else { continue };
+        let kv = s.split(';').next().unwrap_or("").trim();
+        let Some((name, _)) = kv.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        seen.push(name.to_string());
+        if LOGIN_KEYS.iter().any(|x| x.eq_ignore_ascii_case(name)) {
+            parts.push(kv.to_string());
         }
     }
-    if parts.is_empty() {
-        return Err("SSO 未返回 cookie".into());
+    let has = |want: &str| {
+        parts.iter().any(|p| {
+            p.split_once('=')
+                .map(|(n, _)| n.eq_ignore_ascii_case(want))
+                .unwrap_or(false)
+        })
+    };
+    if !(has("UID") && has("CID") && has("SEID")) {
+        let body = r.text().await.unwrap_or_default();
+        return Err(format!(
+            "未换到登录 cookie(收到: [{}]); 响应: {}",
+            seen.join(", "),
+            &body[..body.len().min(160)]
+        ));
     }
     Ok(parts.join("; "))
+}
+
+#[cfg(test)]
+mod qr_tests {
+    use super::*;
+
+    /// 手动验证换 cookie 的判据: 假 uid 必须换不到登录凭据, 且网关 cookie 被过滤。
+    /// cargo test --offline -- --ignored qr_login
+    #[tokio::test]
+    #[ignore]
+    async fn qr_login_rejects_bogus_uid() {
+        let st = Client::new("");
+        let err = fetch_login_cookie(&st, "web", "deadbeef").await.unwrap_err();
+        println!("{err}");
+        assert!(err.contains("未换到登录 cookie"), "{err}");
+        // 网关 cookie 不该出现在错误信息里的"登录凭据"部分
+        assert!(!err.contains("UID=deadbeef"), "{err}");
+    }
 }
 
 /// 把新 cookie 写回 settings_115[0].cookies
