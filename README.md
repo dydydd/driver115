@@ -20,6 +20,10 @@
 | 账号信息 | `user_info()` 昵称/VIP/空间；`uid_from_cookie` / `user_id_from_cookie` 从 cookie 取 uid |
 | 空间/配额 | `index_info` 空间+VIP+昵称、`user_space_info`、`upload_quota`、`dl_quota`、`vip_limit` |
 | 云下载 | `offline_list` 分页/状态筛选、`offline_count`、`offline_task_add/del`、`offline_clear`、`offline_pause/resume/restart`、`offline_quota`、`offline_downpath` |
+| 回收站 | `recyclebin_list/info/revert/clean/clear_all`（彻底删除用 `rb/clean` + 安全密钥） |
+| 分享管理 | `share_send` 创建、`share_list` 我的分享、`share_cancel` 取消 |
+| 文件操作 | `rename_files`、`copy_files`、`mkdir`、`file_info`、`export_dir`/`export_dir_status` |
+| 播放/签到 | `video_play`、`video_def_set`、`points_sign_info`、`points_sign`、`points_balance` |
 | **秒传 / 普通上传** | 115 私有签名完整移植：`sig`/`token`/`k_ec` + AES-128-CBC + CRC32 + LZ4 + OSS 回调 |
 
 压缩包密码、分享码解析、文件大小格式化等辅助函数也都在内。
@@ -101,6 +105,22 @@ driver::offline_downpath(&client, 1150).await?;                    // 默认保�
 ```
 
 `stat` 取值：<=0 全部、1-9 已失败、10-11 已完成、12 进行中。
+
+## 代码结构
+
+```
+src/driver/
+├── mod.rs     核心: Client/cookie、列目录、列文件、路径解析、下载直链、通用 GET/POST
+├── account.rs 用户信息、uid 解析、空间容量、VIP、上传/下载配额
+├── share.rs   分享链接解析、快照、转存、创建/列表/取消
+├── offline.rs 老 lixian 接口 + clouddownload 云下载任务
+├── manage.rs  回收站、移动/删除/搜索、重命名/复制/新建、导出目录树、播放、签到
+├── qr.rs      扫码登录(15 种客户端)
+└── upload.rs  秒传/上传(私有签名 + AES + LZ4 + OSS)
+```
+
+`driver::` 下的公开函数路径保持不变（各子模块 `pub use` 汇总到 `driver`），
+老代码不用改。
 
 ## 扫码登录的多客户端
 
