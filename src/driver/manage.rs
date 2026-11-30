@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use crate::client::Client;
-use super::{cookie, webapi_get, webapi_post, UA};
+use super::{cookie, sha1_hex, user_id_from_cookie, webapi_get, webapi_post, UA};
 
 /// 移动文件/文件夹: 从 pid 移到 target_cid
 pub async fn move_files(
@@ -378,12 +378,21 @@ pub async fn points_sign_info(st: &Client) -> Result<Value, String> {
 
 /// 每日签到: `POST proapi.115.com/android/2.0/user/points_sign`
 ///
-/// 注意: 115 对 web 端 cookie 会拒绝签到, 这里固定用 android 端的 app 段。
+/// 必须带签名, 否则 115 返回「参数错误」:
+/// `token = sha1("{uid}-Points_Sign@#115-{ts}")`, `token_time = ts`。
+/// 另外 115 拒绝 web 段 cookie 签到, 这里固定用 android 端。
 pub async fn points_sign(st: &Client) -> Result<Value, String> {
+    let ck = cookie(st)?;
+    let uid = user_id_from_cookie(&ck).ok_or_else(|| "cookie 里没有 UID".to_string())?;
+    let t = chrono::Utc::now().timestamp();
+    let token = sha1_hex(format!("{uid}-Points_Sign@#115-{t}").as_bytes());
     webapi_post(
         st,
         "https://proapi.115.com/android/2.0/user/points_sign",
-        &[],
+        &[
+            ("token".to_string(), token),
+            ("token_time".to_string(), t.to_string()),
+        ],
     )
     .await
 }

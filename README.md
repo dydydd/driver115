@@ -126,6 +126,25 @@ driver::recyclebin_clean(&client, &[rid], "159357").await?;   // 彻底删除，
 「还原操作尚未执行完成，请稍后再试」，隔几秒再操作；`recyclebin_clean` 的密码是账号的
 115 安全密钥（6 位数字），跟登录密码不是一回事。
 
+## 写操作实测结论
+
+全部用真实账号跑过一遍（临时目录 + 临时文件，跑完彻底清空）：
+
+| 接口 | 结果 |
+|---|---|
+| `mkdir` | 成功，顶层直接给 `cid` / `file_id` |
+| `rename_files` | 成功，返回 `{"data":{"<fid>":"新名字"}}`，字段是 `files_new_name[{fid}]` |
+| `copy_files`（文件） | 成功，`fid[{i}]` + `pid`；副本出现在目标目录 |
+| `copy_files`（目录） | 复制到**子目录**成功；复制到根目录（`pid=0`）返回 `state:true` 但**不产生副本**，115 静默忽略，需要指定非 0 的 pid |
+| `share_send` | 成功，返回 `data.share_code` / `receive_code` / `share_command`；空目录会被拒（"不允许分享空文件夹"） |
+| `share_cancel` | 成功，`share_code` + `action=cancel` |
+| `delete_files` + `recyclebin_revert` | 见上文竞态提示 |
+| `recyclebin_clean` | 成功，需要 6 位安全密钥 |
+| `points_sign` | 需要签名才能过：`token = sha1("{uid}-Points_Sign@#115-{ts}")`、`token_time = ts`，库内已自动计算 |
+
+`points_sign` 的坑值得记一下：不带 `token` 直接 POST 会返回「参数错误」，而不是「已签到」，
+所以"签到失败"不一定是没资格，可能是缺签名。
+
 ## 代码结构
 
 ```
