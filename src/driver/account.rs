@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use crate::client::Client;
-use super::{cookie, loose_i64, space_str, webapi_get, UA};
+use super::{cookie, loose_i64, space_str, webapi_get};
 
 /// 从 cookie 串里取 UID 原始值(115 的 UID 形如 `1234567_A1_xxxxx`)
 pub fn uid_from_cookie(cookie: &str) -> Option<String> {
@@ -21,47 +21,41 @@ pub fn user_id_from_cookie(cookie: &str) -> Option<String> {
     if id.is_empty() { None } else { Some(id) }
 }
 
-/// 用户信息: 昵称 / VIP / 空间容量等。
+/// 账号资料: 昵称 / uid / 头像 / VIP 到期。
 ///
-/// 115 的 `webapi.115.com/user/info` 把 id 放在 `data.user_id` 里, 而前端常读
-/// `uid` / `data.uid`, 所以这里统一补齐: 顶层 `uid` 与 `data.uid` 一定存在,
-/// 值优先取接口返回的 user_id, 取不到就用 cookie 里的 UID 数字前缀。
+/// 昵称和 VIP 只在 `my.115.com/?ct=ajax&ac=nav` 里; `webapi.115.com/user/info`
+/// 返回的是脱敏手机号(放在 `phone`)。后者失败不影响结果。
 pub async fn user_info(st: &Client) -> Result<Value, String> {
     let ck = cookie(st)?;
-    let r = st
-        .http
-        .get("https://webapi.115.com/user/info")
-        .header("Cookie", &ck)
-        .header("User-Agent", UA)
-        .header("Referer", "https://115.com/")
-        .header("Accept", "application/json, text/plain, */*")
-        .send()
-        .await
-        .map_err(|e| format!("user/info 请求失败: {e}"))?;
-    let body = r.text().await.unwrap_or_default();
-    let mut v: Value = serde_json::from_str(&body)
-        .map_err(|e| format!("user/info 非 JSON({e}): {}", &body[..body.len().min(140)]))?;
-
-    let cookie_uid = user_id_from_cookie(&ck);
-    let api_uid = v
-        .pointer("/data/user_id")
+    let nav = webapi_get(st, "https://my.115.com/?ct=ajax&ac=nav", &[]).await?;
+    let d = nav.get("data").cloned().unwrap_or_else(|| json!({}));
+    let uid = d
+        .get("user_id")
         .and_then(|x| {
-            if let Some(n) = x.as_u64() {
-                Some(n.to_string())
+            if let Some(s) = x.as_str() {
+                Some(s.to_string())
+            } else if x.is_null() {
+                None
             } else {
-                x.as_str().map(|s| s.to_string())
+                Some(x.to_string())
             }
-        });
-    let uid = api_uid.or(cookie_uid);
-    if let Some(obj) = v.as_object_mut() {
-        if let Some(u) = &uid {
-            obj.insert("uid".to_string(), json!(u));
-            if let Some(data) = obj.get_mut("data").and_then(|d| d.as_object_mut()) {
-                data.entry("uid".to_string()).or_insert_with(|| json!(u));
-            }
-        }
-    }
-    Ok(v)
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| user_id_from_cookie(&ck))
+        .unwrap_or_default();
+    let phone = webapi_get(st, "https://webapi.115.com/user/info", &[])
+        .await
+        .ok()
+        .and_then(|v| v.get("data").and_then(|x| x.as_str()).map(|s| s.to_string()));
+    Ok(json!({
+        "uid": uid,
+        "user_id": uid,
+        "user_name": d.get("user_name").cloned().unwrap_or(Value::Null),
+        "face": d.get("face").cloned().unwrap_or(Value::Null),
+        "vip": vip_from_nav(&d),
+        "phone": phone,
+        "raw": nav,
+    }))
 }
 
 // ===================== 分享: 解析 / 快照 / 转存 =====================
@@ -117,19 +111,16 @@ pub async fn index_info(st: &Client, count_space_nums: u8) -> Result<Value, Stri
     let uid = ui
         .get("uid")
         .cloned()
-        .filter(|x| !x.is_null())
+        .filter(|x| !x.as_str().unwrap_or("").is_empty())
         .or_else(|| user_id_from_cookie(&ck).map(|s| json!(s)))
         .unwrap_or(Value::Null);
-    let user_name = ui
-        .pointer("/data/user_name")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let user_name = ui.get("user_name").cloned().unwrap_or(Value::Null);
 
     Ok(json!({
         "uid": uid,
         "user_id": uid,
         "user_name": user_name,
-        "vip": vip_summary(&ui),
+        "vip": ui.get("vip").cloned().unwrap_or(Value::Null),
         "space": {
             "all_total": total,
             "all_use": used,
@@ -137,47 +128,46 @@ pub async fn index_info(st: &Client, count_space_nums: u8) -> Result<Value, Stri
             "used_percent": (used_p * 100.0).round() / 100.0,
         },
         "count": d.get("count").cloned().unwrap_or(Value::Null),
-        "devices": d.get("devices").cloned().unwrap_or(Value::Null),
+        "devices": d
+            .get("login_devices_info")
+            .or_else(|| d.get("devices"))
+            .cloned()
+            .unwrap_or(Value::Null),
         "raw": v,
     }))
 }
 
-/// 从 `user/info` 的响应里挑出 VIP 字段(115 各端字段名不完全一致, 全部保留在 raw)
-fn vip_summary(ui: &Value) -> Value {
-    let d = ui.get("data").cloned().unwrap_or_else(|| json!({}));
+/// `nav` 里的 VIP: `vip`(0/1) + `expire`(到期时间戳) + `mark3`(权限位)
+fn vip_from_nav(d: &Value) -> Value {
     let is_vip = d
         .get("vip")
-        .and_then(|x| {
-            if let Some(b) = x.as_bool() {
-                Some(b)
-            } else if let Some(n) = x.as_i64() {
-                Some(n > 0)
-            } else {
-                x.get("level").and_then(|l| l.as_i64()).map(|l| l > 0)
-            }
-        })
-        .or_else(|| d.get("is_vip").and_then(|x| x.as_bool()));
-    let level = d
-        .get("vip_level")
-        .cloned()
-        .or_else(|| d.get("vip").and_then(|v| v.get("level").cloned()))
-        .unwrap_or(Value::Null);
-    let expire = d
-        .get("vip_expire")
-        .cloned()
-        .or_else(|| d.get("vip").and_then(|v| v.get("expire").cloned()))
-        .unwrap_or(Value::Null);
+        .and_then(|x| x.as_i64().map(|n| n > 0).or_else(|| x.as_bool()))
+        .unwrap_or(false);
+    let expire = d.get("expire").and_then(|x| x.as_i64()).unwrap_or(0);
+    let forever = d
+        .get("forever")
+        .and_then(|x| x.as_i64().map(|n| n > 0).or_else(|| x.as_bool()))
+        .unwrap_or(false);
+    let expire_text = if expire > 0 {
+        chrono::DateTime::from_timestamp(expire, 0)
+            .map(|t| t.format("%Y-%m-%d").to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let now = chrono::Utc::now().timestamp();
+    let days_left = if expire > now {
+        ((expire - now) as f64 / 86400.0).ceil() as i64
+    } else {
+        0
+    };
     json!({
         "is_vip": is_vip,
-        "level": level,
+        "forever": forever,
         "expire": expire,
-        "raw": {
-            "vip": d.get("vip").cloned().unwrap_or(Value::Null),
-            "vip_info": d.get("vip_info").cloned().unwrap_or(Value::Null),
-            "is_vip": d.get("is_vip").cloned().unwrap_or(Value::Null),
-            "vip_level": d.get("vip_level").cloned().unwrap_or(Value::Null),
-            "vip_expire": d.get("vip_expire").cloned().unwrap_or(Value::Null),
-        },
+        "expire_text": expire_text,
+        "days_left": days_left,
+        "level_mask": d.get("mark3").cloned().unwrap_or(Value::Null),
     })
 }
 

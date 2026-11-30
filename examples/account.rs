@@ -14,8 +14,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("uid        = {}", v["uid"]);
             println!("昵称       = {}", v["user_name"]);
             println!(
-                "VIP        = {}  level={}  到期={}",
-                v["vip"]["is_vip"], v["vip"]["level"], v["vip"]["expire"]
+                "VIP        = {}  到期={}  剩余{}天  mask={}",
+                v["vip"]["is_vip"], v["vip"]["expire_text"], v["vip"]["days_left"], v["vip"]["level_mask"]
             );
             println!("总空间     = {}", v["space"]["all_total"]["text"]);
             println!(

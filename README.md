@@ -62,16 +62,18 @@ println!("{url}");
 ## 账号信息
 
 ```rust
-let v = driver::user_info(&client).await?;          // webapi.115.com/user/info
-println!("{} {}", v["uid"], v["data"]["user_name"]); // uid 一定存在
+let v = driver::user_info(&client).await?;   // my.115.com/?ct=ajax&ac=nav
+println!("{} {} vip={} 到期={}", v["uid"], v["user_name"],
+         v["vip"]["is_vip"], v["vip"]["expire_text"]);
 
 let ck = driver::cookie(&client)?;
-let uid = driver::user_id_from_cookie(&ck);         // UID=1234567_A1_xxx -> "1234567"
+let uid = driver::user_id_from_cookie(&ck);  // UID=1234567_A1_xxx -> "1234567"
 ```
 
-115 的 `user/info` 把 id 放在 `data.user_id`，前端常读 `uid` / `data.uid`，
-所以 `user_info()` 会把顶层 `uid` 和 `data.uid` 一起补齐，取不到接口值时用 cookie 的 UID 数字前缀兜底。
-`check()` 也会带上 `uid` 字段。
+昵称、头像、VIP 到期只在 `my.115.com/?ct=ajax&ac=nav` 里；`webapi.115.com/user/info`
+返回的是脱敏手机号，本库把它放在 `phone`。`vip` 结构为
+`{is_vip, forever, expire, expire_text, days_left, level_mask}`，`expire` 是时间戳。
+`user_id` 取不到时用 cookie 的 UID 数字前缀兜底，`check()` 也会带上 `uid`。
 
 ## 空间 / VIP / 配额
 
@@ -105,6 +107,11 @@ driver::offline_downpath(&client, 1150).await?;                    // 默认保�
 ```
 
 `stat` 取值：<=0 全部、1-9 已失败、10-11 已完成、12 进行中。
+
+`offline_quota` 返回 `{"quota": {quota, total}, "packages": {packages: [...]}}`，
+`quota`/`total` 就是当前云下载可用配额与总量。`recyclebin_list` 的 `rb_pass=1`
+表示该账号设置过安全密钥，`recyclebin_clean` / `recyclebin_clear_all` 必须传它，
+否则 115 会拒绝。
 
 ## 代码结构
 

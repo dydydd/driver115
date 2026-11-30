@@ -317,12 +317,19 @@ pub async fn file_info(st: &Client, file_id: &str) -> Result<Value, String> {
     if id.is_empty() {
         return Err("缺少 file_id".into());
     }
-    webapi_get(
+    let v = webapi_get(
         st,
         "https://webapi.115.com/files/get_info",
         &[("file_id", id.to_string())],
     )
-    .await
+    .await?;
+    // 115 这里返回的 data 是数组(单元素), 归一化成对象
+    let first = match v.get("data") {
+        Some(Value::Array(a)) => a.first().cloned().unwrap_or(Value::Null),
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    Ok(json!({"file": first, "raw": v}))
 }
 
 /// 导出目录树: `POST webapi.115.com/files/export_dir`
@@ -401,12 +408,23 @@ pub async fn video_play(st: &Client, pickcode: &str) -> Result<Value, String> {
     if pc.is_empty() {
         return Err("缺少 pickcode".into());
     }
-    webapi_get(
+    let v = webapi_get(
         st,
         "https://webapi.115.com/files/video",
         &[("pickcode", pc.to_string())],
     )
-    .await
+    .await?;
+    Ok(json!({
+        "file_name": v.get("file_name").cloned().unwrap_or(Value::Null),
+        "pick_code": v.get("pick_code").cloned().unwrap_or(Value::Null),
+        "m3u8": v.get("video_url").cloned().unwrap_or(Value::Null),
+        "origin_url": v.get("origin_file_url").cloned().unwrap_or(Value::Null),
+        "thumb": v.get("thumb_url").cloned().unwrap_or(Value::Null),
+        "duration_sec": v.get("play_long").cloned().unwrap_or(Value::Null),
+        "definition_list": v.get("definition_list").cloned().unwrap_or(Value::Null),
+        "user_def": v.get("user_def").cloned().unwrap_or(Value::Null),
+        "raw": v,
+    }))
 }
 
 /// 设置播放清晰度: `POST webapi.115.com/files/video_def`
