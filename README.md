@@ -18,6 +18,8 @@
 | 批量操作 | 移动、删除（进回收站） |
 | 扫码登录 | 15 种客户端（含微信/支付宝/抖音小程序），二维码 PNG base64、轮询状态、POST `login/qrcode/` 换 cookie |
 | 账号信息 | `user_info()` 昵称/VIP/空间；`uid_from_cookie` / `user_id_from_cookie` 从 cookie 取 uid |
+| 空间/配额 | `index_info` 空间+VIP+昵称、`user_space_info`、`upload_quota`、`dl_quota`、`vip_limit` |
+| 云下载 | `offline_list` 分页/状态筛选、`offline_count`、`offline_task_add/del`、`offline_clear`、`offline_pause/resume/restart`、`offline_quota`、`offline_downpath` |
 | **秒传 / 普通上传** | 115 私有签名完整移植：`sig`/`token`/`k_ec` + AES-128-CBC + CRC32 + LZ4 + OSS 回调 |
 
 压缩包密码、分享码解析、文件大小格式化等辅助函数也都在内。
@@ -66,6 +68,39 @@ let uid = driver::user_id_from_cookie(&ck);         // UID=1234567_A1_xxx -> "12
 115 的 `user/info` 把 id 放在 `data.user_id`，前端常读 `uid` / `data.uid`，
 所以 `user_info()` 会把顶层 `uid` 和 `data.uid` 一起补齐，取不到接口值时用 cookie 的 UID 数字前缀兜底。
 `check()` 也会带上 `uid` 字段。
+
+## 空间 / VIP / 配额
+
+```rust
+let v = driver::index_info(&client, 0).await?;          // files/index_info + user/info
+println!("{} {} {}", v["uid"], v["user_name"], v["vip"]["is_vip"]);
+println!("{} / {}", v["space"]["all_use"]["text"], v["space"]["all_total"]["text"]);
+
+driver::user_space_info(&client).await?;   // proapi/{app}/user/space_info（简略）
+driver::upload_quota(&client).await?;      // uplb getuploadquota.php
+driver::dl_quota(&client).await?;          // 免登录下载流量（分享直链每日额度）
+driver::vip_limit(&client, 2).await?;      // user/vip_limit?feature=2
+```
+
+`index_info` 把 `space_info.all_total / all_use / all_remain` 归一化成 `{bytes, text}` 并算出
+`used_percent`；VIP 各端字段名不一致，`vip.raw` 里保留了 `vip` / `vip_info` / `is_vip` / `vip_level` / `vip_expire` 原值。
+
+## 云下载（离线任务）
+
+老的 `115.com/web/lixian` 接口只够提交和粗列，115 现在走 `clouddownload.115.com/?ac=...`，本库两套都留了：
+
+```rust
+let q = driver::offline_quota(&client).await?;                    // ?ac=get_quota_info + package_array
+let list = driver::offline_list(&client, 1, 30, 0).await?;         // ?ac=task_lists  page/page_size/stat
+driver::offline_count(&client).await?;                             // ?ac=task_count
+driver::offline_task_add(&client, "magnet:?xt=urn:btih:...", "0", "").await?;
+driver::offline_pause(&client, "info_hash").await?;                // 还有 resume / restart
+driver::offline_task_del(&client, &["hash1", "hash2"], false).await?;
+driver::offline_clear(&client, 1).await?;                          // 0 已完成 1 全部 2 失败 3 进行中
+driver::offline_downpath(&client, 1150).await?;                    // 默认保存目录
+```
+
+`stat` 取值：<=0 全部、1-9 已失败、10-11 已完成、12 进行中。
 
 ## 扫码登录的多客户端
 
