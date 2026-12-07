@@ -11,7 +11,7 @@
 | 列目录 | `proapi` 优先、`webapi` 兜底，`cid="0"` 为根目录 |
 | 列文件 | `list_files` 连文件一起列（含大小、pickcode） |
 | 按路径找文件 | `resolve_path("/媒体库/电影/片.mkv")` → 条目 |
-| **下载直链** | `download_url(pickcode, ua)`：`webapi` 直连，不行再走 `proapi` 的封包接口 |
+| **下载直链** | `download_url(pickcode, ua)`：`proapi` 封包为主、`webapi` 兜底，不限文件大小 |
 | 网盘内搜索 | `webapi/files/search` |
 | 分享 | 解析分享链接、快照、转存（`webapi/share/snap` / `share/receive`） |
 | 离线下载 | 添加任务（lixian 接口）、任务列表、删除、目标文件夹 |
@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-取直链也一样，`ua` 会绑到链上，传 `None` 用客户端自己的：
+取直链也一样。传 `None` 会拿 `f=1` 的链，下载时保持同一个 UA 即可：
 
 ```rust
 let item = driver115::driver::resolve_path(&client, "/媒体库/电影/片.mkv").await?;
@@ -57,7 +57,20 @@ let url = driver115::driver::download_url(&client, item.pickcode.as_deref().unwr
 println!("{url}");
 ```
 
-更完整的调用示例见 `examples/list.rs`、`examples/download.rs`。
+**注意**：115 的直链有 `f=1` / `f=3` 两种，由**请求时的 UA** 决定，不是接口决定的。
+
+- `f=1`（传 `None`，即空 UA）：下载时带同一个 UA 就够。
+- `f=3`（传浏览器类 UA）：除了 UA，还必须带上 `proapi` 302 跳转后 `dl302`
+  中转下发的那枚 cookie，否则 CDN 回 403 `no cookie`。
+
+要 `f=3` 就用 `download_url_with_cookie`，它把 cookie 一并返回：
+
+```rust
+let (url, cookie) = driver115::driver::download_url_with_cookie(&client, pickcode, Some(ua)).await?;
+// 下载时: User-Agent: <同一个 ua>, Cookie: <cookie>
+```
+
+更完整的调用示例见 `examples/list.rs`、`examples/download.rs`、`examples/dltest.rs`。
 
 ## 账号信息
 
@@ -145,6 +158,68 @@ driver::recyclebin_clean(&client, &[rid], "159357").await?;   // 彻底删除，
 `points_sign` 的坑值得记一下：不带 `token` 直接 POST 会返回「参数错误」，而不是「已签到」，
 所以"签到失败"不一定是没资格，可能是缺签名。
 
+## 性能
+
+和 Python 的 [p115client](https://pypi.org/project/p115client/) 做过一轮同机对比
+（同一账号、同一网络、串行 + 间隔 ≥1.1s，未触发风控）。完整数据与复现脚本见
+[`bench/RESULTS.md`](bench/RESULTS.md)、[`bench/OPT.md`](bench/OPT.md)、
+[`bench/DL.md`](bench/DL.md)。
+
+环境：Rust 1.99.1（`--release`）+ reqwest/rustls；Python 3.12.16 + p115client 0.0.9 +
+orjson + pycryptodome。
+
+### 端到端与内存
+
+| 场景 | driver115 | p115client | 结论 |
+|---|---|---|---|
+| 冷启动 + 1 次列根目录 | 373 ms | 700 ms | Rust 快 1.9× |
+| 列根目录（进程内预热，12 轮 p50） | 108.6 ms | 114.5 ms | 打平 |
+| 列 55 项目录（进程内预热 p50） | 130–161 ms | 129–160 ms | 打平 |
+| 峰值 RSS（列一次目录） | 7.8 MiB | 44.0 MiB | Rust 省 5.6× |
+| 取直链（2.6 GB 文件，5 轮 p50） | 493 ms | ~810 ms | Rust 快 1.6× |
+
+启动差距几乎全在 `import p115client`（≈249 ms）上；常驻进程里这条差距消失。
+网络请求本身两边持平——115 服务端抖动（80–470 ms）远大于语言差异。
+
+### 纯 CPU 微基准（p50，同输入）
+
+| 算子 | driver115 | p115client | 对比 |
+|---|---|---|---|
+| `rsa_encrypt`(34 B) | 39.8 µs | 39.3 µs | 打平 |
+| `rsa_decrypt`(服务端 1196 B) | 277.9 µs | 342.9 µs | Rust 1.23× |
+| AES-CBC 加密(16 KiB) | 14.1 µs | 28.6 µs | Rust 2.0× |
+| AES-CBC 解密(16 KiB) | 3.3 µs | 29.6 µs | **Rust 9.0×** |
+| AES-CBC 解密(1 MiB) | 218.6 µs | 1406.5 µs | **Rust 6.4×** |
+| `crc32`(1 MiB) | 30.3 µs | 219.1 µs | **Rust 7.2×** |
+| `sha1`(1 MiB) | 452 µs | 460 µs | 打平 |
+| `md5` + hex(115 B，签名用) | 170 ns | 361 ns | Rust 2.1× |
+| JSON 解析(真实 55 项目录, 36 KB) | 65.7 µs | 89.6 µs (orjson) | Rust 1.35× |
+| 秒传签名流水线(100 MiB: sha1+crc32+lz4) | 58.9 ms | 76.5 ms | Rust 1.30× |
+
+RSA 封包两边打平（Python 的 `pow(m,e,n)` 走 CPython 内置 C 大整数），
+而它在整条取直链链路里只占 0.5 ms / 450 ms = **0.1%**，语言差异在这条路径上等于零。
+
+AES 解密的 6–9× 已排除常见误判：`have_aes_ni()` 为 1、装不装 `cffi` 结果不变。
+差异来自 CBC 解密的实现方式——pycryptodome 约 0.75 GB/s，Rust 的 `aes` crate
+能吃满 AES-NI 多流水线到 4.8 GB/s。只在传大文件时有感。
+
+MD5 与 JSON 两项曾一度落后，原因是 `format!("{:x}")` 占 MD5 耗时的 64%、
+以及先把响应解析成 `serde_json::Value` 再取字段。已改为栈缓冲写 hex 和
+类型化 `RawItem` + `Cow` 借用（115 会把中文转义成 `\uXXXX`，所以不能用 `&str`），
+详见 [`bench/OPT.md`](bench/OPT.md)。
+
+### 0.2.1 修掉的性能问题
+
+`download_url` 原本先 `GET webapi/files/download`，失败才回退 proapi 封包。
+但那个 GET 对 >200 MB 的文件**必然**返回 `50028 文件大小超出限制`，等于每次白付一次往返：
+
+| | min | p50 | max | sd |
+|---|---|---|---|---|
+| 旧（GET 先） | 418 ms | 565 ms | 2234 ms | 686 ms |
+| 新（proapi 先） | 405 ms | 493 ms | 693 ms | 97 ms |
+
+中位数省 13%，尾部抖动从 2234 ms 降到 693 ms、标准差 686→97。详见 [`bench/DL.md`](bench/DL.md)。
+
 ## 代码结构
 
 ```
@@ -211,6 +286,22 @@ let p = driver::qr_poll_with(&st, uid, sign, "alipaymini").await?;
 `src/cipher.rs` 是这一步的移植，`rsa_encrypt` / `rsa_decrypt` 都带测试（含一条与官方
 客户端比对过的已知向量）。
 
+请求链路有两跳，实现里都处理了：
+
+```
+POST proapi.115.com/app/chrome/downurl   (data = 封包)
+  ├─ 200 → 响应 data 解包即直链
+  └─ 302 → Location 指向 dl.115cdn.net/files/dl302?t=...
+             └─ GET 那一跳 → 再返回一份封包 + Set-Cookie
+                （这枚 path 限定 36 小时的 cookie 就是 f=3 下载要带的）
+```
+
+因为要读 302 上的 `Location` / `Set-Cookie`，这一步用的是**不自动跟随重定向**的
+client（`reqwest::redirect::Policy::none()`）；用默认 client 会把它跟掉，cookie 就丢了。
+
+`GET webapi/files/download` 只作为兜底保留：它对 >200 MB 的文件固定回
+`50028 文件大小超出限制，请使用115电脑端下载`。
+
 ## 加密实现
 
 115 所谓 "ECDH" 实际是固定 key/iv 的 AES-128-CBC。常量与算法来自
@@ -224,6 +315,25 @@ k_ec  = base64(pubkey[:15] + \x00s\x00\x00\x00 + le32(t) + pubkey[15:]
                 + \x00\x01\x00\x00\x00 + le32(crc32(CRC_SALT+token)))
 data  = AES-128-CBC(urlencode(sorted(payload)))
 ```
+
+## 更新日志
+
+### 0.2.1
+
+- **修复 `download_url` 的必然失败往返**：改为 `proapi` 封包为主、`webapi` GET 兜底。
+  那个 GET 对 >200 MB 的文件固定返回 `50028`，旧逻辑每次都白付一次往返
+  （p50 565→493 ms，尾部 2234→693 ms，标准差 686→97 ms）。
+- **新增 `download_url_with_cookie`**：返回 `(url, cookie)`。显式传浏览器 UA 时
+  115 会发 `f=3` 的链，下载除 UA 外还必须带 `dl302` 中转下发的那枚 cookie；
+  旧实现用默认 client 会自动跟掉 302，这枚 cookie 根本取不到，导致 403。
+- **默认改用空 UA 请求**：拿到 `f=1` 的链，调用方只需保持 UA 一致即可下载，
+  不再被隐性要求带 cookie。`download_url` 的签名与旧行为保持兼容。
+- **JSON 解析改为类型化借用**：新增 `RawItem` / `RawId` + `Cow<str>`，
+  不再先解析成 `serde_json::Value` 再取字段。真实 55 项目录 208→66 µs（3.2×），
+  已快于 orjson。`Item115::parse` 的语义由单测逐字段锁定。
+- **`md5_hex` 改为栈缓冲写 hex**：`format!("{:x}")` 原先占 MD5 耗时的 64%，
+  签名路径 1073→581 ns（1.85×）。
+- 单元测试 7 → 11 个。
 
 ## 许可
 

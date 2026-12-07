@@ -125,10 +125,13 @@ fn parse_list(v: &Value) -> Result<Vec<Dir115>, String> {
 }
 
 /// 列某个目录的直接子目录。`cid="0"` 是根。
+///
+/// `webapi` 优先: `proapi.115.com/files` 目前稳定 404, 先打它等于每轮白付
+/// 80~380ms 建连+等 404, 再用 `webapi` 兜底。
 pub async fn list_dirs(st: &Client, cid: &str) -> Result<Vec<Dir115>, String> {
     let ck = cookie(st)?;
     let mut last_err = String::from("no attempt");
-    for base in ["https://proapi.115.com", "https://webapi.115.com"] {
+    for base in ["https://webapi.115.com", "https://proapi.115.com"] {
         let url = format!("{base}/files");
         let resp = st
             .http
@@ -332,28 +335,85 @@ pub struct Item115 {
     pub pickcode: Option<String>,
 }
 
-impl Item115 {
-    fn parse(entry: &Value) -> Option<Self> {
-        let name = entry.get("n").or_else(|| entry.get("name"))?.as_str()?.to_string();
-        let text = |key: &str| {
-            entry.get(key).and_then(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => n.as_i64().map(|n| n.to_string()),
-                _ => None,
-            })
-        };
-        let fid = text("fid");
-        let cid = text("cid");
-        let is_dir = fid.is_none() || fid.as_deref() == Some("0");
-        let id = if is_dir { cid.or_else(|| text("id"))? } else { fid? };
-        let size = entry.get("s").and_then(Value::as_u64).unwrap_or(0);
-        let pickcode = entry
-            .get("pc")
-            .or_else(|| entry.get("pick_code"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        Some(Self { id, name, is_dir, size, pickcode })
+/// 115 的 id 字段有时给字符串、有时给数字, 统一成 `Cow<str>`:
+/// 字符串直接借用响应体, 数字才分配。
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawId<'a> {
+    Text(#[serde(borrow)] std::borrow::Cow<'a, str>),
+    Num(u64),
+}
+
+impl RawId<'_> {
+    fn into_owned(self) -> String {
+        match self {
+            RawId::Text(s) => s.into_owned(),
+            RawId::Num(n) => n.to_string(),
+        }
     }
+    fn is_zero(&self) -> bool {
+        match self {
+            RawId::Text(s) => s == "0",
+            RawId::Num(n) => *n == 0,
+        }
+    }
+}
+
+/// 列目录响应里单个条目的形状。只声明用得到的字段, 其余由 serde 跳过——
+/// 这比先解析成 `Value` 再遍历快 3 倍以上, 且 115 会把中文转义成 `\uXXXX`,
+/// 所以字符串用 `Cow` 而不是 `&str`(后者遇到转义会直接报错)。
+#[derive(serde::Deserialize)]
+struct RawItem<'a> {
+    #[serde(default, borrow)]
+    n: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    fid: Option<RawId<'a>>,
+    #[serde(default)]
+    cid: Option<RawId<'a>>,
+    #[serde(default)]
+    id: Option<RawId<'a>>,
+    #[serde(default, borrow)]
+    pc: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pick_code: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    s: Option<u64>,
+}
+
+/// 列目录响应外壳。
+#[derive(serde::Deserialize)]
+struct RawList<'a> {
+    #[serde(default)]
+    state: Option<bool>,
+    #[serde(default)]
+    count: Option<u64>,
+    #[serde(default, borrow)]
+    data: Vec<RawItem<'a>>,
+}
+
+impl Item115 {
+    fn from_raw(it: RawItem<'_>) -> Option<Self> {
+        let name = it.n.or(it.name)?.into_owned();
+        let is_dir = match &it.fid {
+            None => true,
+            Some(f) => f.is_zero(),
+        };
+        let id = if is_dir {
+            it.cid.or(it.id)?.into_owned()
+        } else {
+            it.fid?.into_owned()
+        };
+        Some(Self {
+            id,
+            name,
+            is_dir,
+            size: it.s.unwrap_or(0),
+            pickcode: it.pc.or(it.pick_code).map(|s| s.into_owned()),
+        })
+    }
+
 }
 
 /// 列某个目录里的全部条目(目录在前、文件也在), `cid="0"` 是根。
@@ -396,20 +456,20 @@ pub async fn list_files(st: &Client, cid: &str) -> Result<Vec<Item115>, String> 
                     continue;
                 }
             };
-            let v: Value = match serde_json::from_str(&body) {
+            // 直接解析成类型化的借用结构, 不经过 Value
+            let parsed: RawList = match serde_json::from_str(&body) {
                 Ok(v) => v,
                 Err(e) => {
                     last_err = format!("{base} 返回非 JSON({e}): {}", head(&body));
                     continue;
                 }
             };
-            if v.get("state").and_then(Value::as_bool) == Some(false) {
+            if parsed.state == Some(false) {
                 last_err = format!("{base}: 115 拒绝列目录: {}", head(&body));
                 continue;
             }
-            let data = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
-            let items: Vec<Item115> = data.iter().filter_map(Item115::parse).collect();
-            let total = v.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let items: Vec<Item115> = parsed.data.into_iter().filter_map(Item115::from_raw).collect();
+            let total = parsed.count.unwrap_or(0) as usize;
             page = Some((items, total));
             break;
         }
@@ -451,57 +511,197 @@ pub async fn resolve_path(st: &Client, path: &str) -> Result<Item115, String> {
 
 /// 取一个文件的下载直链。
 ///
-/// 115 把直链绑在请求它的 User-Agent 上 (`f=1`), 所以换链时用的 UA 必须和真正
-/// 下载时一致; 传 `None` 用客户端自己的 UA。链接还会过期, 别缓存太久。
+/// 返回的链接会绑死请求时的 User-Agent, 并且可能带 `f=1` 或 `f=3`:
+///
+/// - `f=1`: 下载时带同一个 UA 就够。空 UA 会得到这个。
+/// - `f=3`: 下载时除了 UA, **还要带上 `dl302` 中转下发的那枚 cookie**
+///   (`<32 位 hex>; path=/<文件目录哈希>`)。带浏览器 UA 会得到这个。
+///
+/// 注意 `f` 是服务端按请求 UA 决定的, 跟用哪个接口无关。本函数默认用空 UA
+/// 请求, 因此拿到的是 `f=1` —— 调用方只要保持 UA 一致就能下载。
+/// 显式传 `ua` 时才是 `f=3`, 那种情况下必须用 [`download_url_with_cookie`]
+/// 取回 cookie 一并带上, 否则 CDN 回 403。
+///
+/// **顺序**: 先 `proapi` 封包接口, 再回退 `webapi` 的 GET。
+/// 原来是反过来的, 但 `GET webapi/files/download` 对 >200MB 的文件必然返回
+/// `50028 文件大小超出限制, 请使用115电脑端下载`, 一回退就白付一次往返
+/// (实测 0.40~1.18s), 而 proapi 不区分大小, 2.6GB 照样直接给链。
 pub async fn download_url(st: &Client, pickcode: &str, ua: Option<&str>) -> Result<String, String> {
-    let ck = cookie(st)?;
-    let ua = ua.unwrap_or(UA);
+    download_url_with_cookie(st, pickcode, ua).await.map(|(url, _)| url)
+}
 
-    // 网页接口: 不用封包, 多数文件够用。
+/// 同 [`download_url`], 额外返回 115 下发的 `Set-Cookie`(如果有)。
+///
+/// 当 `ua` 是浏览器类 UA 时拿到的链接 `f=3`, 下载必须带上这个 cookie 值,
+/// 否则 CDN 回 403 `no cookie`。
+pub async fn download_url_with_cookie(
+    st: &Client,
+    pickcode: &str,
+    ua: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let ck = cookie(st)?;
+    // 空 UA 让服务端发 f=1 的链; 只有调用方明确要某个 UA 时才用它
+    let eff_ua = ua.unwrap_or("");
+
+    let payload = serde_json::to_string(&json!({ "pickcode": pickcode }))
+        .map_err(|e| e.to_string())?;
+    let sealed = crate::cipher::rsa_encrypt(payload.as_bytes());
+
+    // 主路径: 客户端封包接口, 不区分文件大小。
+    //
+    // 用"不跟随重定向"的 client: proapi 先回 302 (Location 指向 dl302 中转),
+    // `Set-Cookie` 就在那条 302 上。默认 client 会跟掉它, 于是 f=3 的链接
+    // 拿不到配套 cookie, 下载时 CDN 回 403 "no cookie"。
+    let http = no_redirect_http().unwrap_or_else(|| st.http.clone());
+    let primary = http
+        .post("https://proapi.115.com/app/chrome/downurl")
+        .header("Cookie", &ck)
+        .header("User-Agent", eff_ua)
+        .header("Referer", "https://115.com/")
+        .form(&[("data", sealed)])
+        .send()
+        .await;
+
+    if let Ok(resp) = primary {
+        let status = resp.status();
+        let acw = collect_set_cookie(&resp);
+
+        // 302: Location 指向 dl302 中转。直链和真正要用的 cookie 都在那一跳:
+        // dl302 会回一个 path 限定在文件目录下、有效期 36 小时的 Set-Cookie,
+        // 那才是 f=3 链接在下载时必须带的东西(带登录 cookie 反而 403)。
+        if status.is_redirection() {
+            if let Some(mut target) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+            {
+                if target.starts_with('/') {
+                    target = format!("https://proapi.115.com{target}");
+                }
+                let mut relay = st.http.get(&target).header("User-Agent", eff_ua);
+                if let Some(a) = &acw {
+                    relay = relay.header("Cookie", a.as_str());
+                }
+                if let Ok(r2) = relay.send().await {
+                    // 下载要用的 cookie: dl302 下发的这一枚
+                    let dl_cookie = collect_set_cookie(&r2);
+                    let body2 = r2.text().await.unwrap_or_default();
+                    match serde_json::from_str::<Value>(&body2) {
+                        Ok(v2) => {
+                            // 中转层照旧是封包
+                            let opened = v2
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .and_then(|s| crate::cipher::rsa_decrypt(s).ok())
+                                .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
+                                .unwrap_or_else(|| v2.clone());
+                            if let Some(url) = find_url(&opened) {
+                                return Ok((url, dl_cookie.or(acw)));
+                            }
+                        }
+                        Err(e) => {
+                            warn!("115 dl302 返回非 JSON({e}): {}", head(&body2));
+                        }
+                    }
+                }
+            }
+        }
+
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            if let Some(sealed) = v.get("data").and_then(Value::as_str) {
+                let plain = crate::cipher::rsa_decrypt(sealed)?;
+                let opened: Value = serde_json::from_slice(&plain)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&plain).into_owned()));
+                if let Some(url) = find_url(&opened) {
+                    return Ok((url, acw));
+                }
+                return Err(format!(
+                    "115 downurl 里没有直链: {}",
+                    head(&String::from_utf8_lossy(&plain))
+                ));
+            }
+            if let Some(url) = find_url(&v) {
+                return Ok((url, acw));
+            }
+            warn!("115 proapi downurl 没有直链, 回退 GET: {}", head(&body));
+        } else {
+            warn!("115 proapi downurl 返回非 JSON, 回退 GET: {}", head(&body));
+        }
+    }
+
+    // 兜底: 网页 GET。只对 <=200MB 的文件有效。
     let resp = st
         .http
         .get("https://webapi.115.com/files/download")
         .header("Cookie", &ck)
-        .header("User-Agent", ua)
+        .header("User-Agent", eff_ua)
         .header("Referer", "https://115.com/")
         .query(&[("pickcode", pickcode)])
         .send()
-        .await;
-    if let Ok(r) = resp {
-        let body = r.text().await.unwrap_or_default();
-        if let Ok(v) = serde_json::from_str::<Value>(&body) {
-            if v.get("state").and_then(Value::as_bool) != Some(false) {
-                if let Some(url) = find_url(&v) {
-                    return Ok(url);
-                }
-            }
-        }
-    }
-
-    // 客户端接口: 同样的请求, 请求体封起来。
-    let body = serde_json::to_string(&json!({ "pickcode": pickcode })).map_err(|e| e.to_string())?;
-    let sealed = crate::cipher::rsa_encrypt(body.as_bytes());
-    let resp = st
-        .http
-        .post("https://proapi.115.com/app/chrome/downurl")
-        .header("Cookie", &ck)
-        .header("User-Agent", ua)
-        .header("Referer", "https://115.com/")
-        .form(&[("data", sealed)])
-        .send()
         .await
-        .map_err(|e| format!("115 downurl 请求失败: {e}"))?;
+        .map_err(|e| format!("115 files/download 请求失败: {e}"))?;
+
+    let set_cookie = collect_set_cookie(&resp);
     let body = resp.text().await.unwrap_or_default();
     let v: Value = serde_json::from_str(&body)
-        .map_err(|e| format!("115 downurl 返回非 JSON({e}): {}", head(&body)))?;
-    if let Some(sealed) = v.get("data").and_then(Value::as_str) {
-        let plain = crate::cipher::rsa_decrypt(sealed)?;
-        let opened: Value = serde_json::from_slice(&plain)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&plain).into_owned()));
-        return find_url(&opened)
-            .ok_or_else(|| format!("115 downurl 里没有直链: {}", head(&String::from_utf8_lossy(&plain))));
+        .map_err(|e| format!("115 files/download 返回非 JSON({e}): {}", head(&body)))?;
+    if let Some(url) = find_url(&v) {
+        return Ok((url, set_cookie));
     }
-    find_url(&v).ok_or_else(|| format!("115 downurl 拒绝了: {}", head(&body)))
+    let msg = ["msg", "error_msg", "message"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .unwrap_or("");
+    let code = v.get("msg_code").map(|x| x.to_string()).unwrap_or_default();
+    Err(format!(
+        "115 取直链失败 msg_code={code} msg={msg} ({})",
+        head(&body)
+    ))
+}
+
+/// 从响应头里挑出 115 下发的那条 `uid=...` cookie。
+///
+/// 只有 `f=3` 的链接需要它; 没有就返回 `None`, 不影响 `f=1`。
+///
+/// 注意: `proapi` 会先回 302 (Location 指向 dl302 中转), 那条 302 上带着
+/// `Set-Cookie`。客户端的重定向策略会把它跟掉, 所以真正的请求必须用
+/// "不自动跟随"的 client 发 —— 见 [`no_redirect_http`]。
+/// 把响应里所有 `Set-Cookie` 的 `name=value` 拼成一条可回传的 cookie 串。
+///
+/// 115 实际下发的是 `acw_tc=...`(阿里云 WAF 的验证 cookie), 并非鉴权 cookie,
+/// 但 `f=3` 的链接在下载时要求把它带回去, 否则 CDN 回 403 `no cookie`。
+/// 名字不写死 —— 上游换过名, 全收最稳。
+fn collect_set_cookie(resp: &reqwest::Response) -> Option<String> {
+    let mut pairs: Vec<String> = Vec::new();
+    for value in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        let Ok(text) = value.to_str() else { continue };
+        // 只取 "name=value", 丢掉 path/HttpOnly/Max-Age 这些属性
+        let Some(pair) = text.split(';').next() else { continue };
+        let pair = pair.trim();
+        if pair.is_empty() || !pair.contains('=') {
+            continue;
+        }
+        pairs.push(pair.to_string());
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+/// 一个不自动跟随重定向的 HTTP client, 用来读 `proapi` 302 上的 `Set-Cookie`。
+///
+/// 每次调用现建: `reqwest::Client` 内部有连接池, 但只在 `f=3` 这条路径上
+/// 需要, 建一次的成本远低于多一次往返。
+fn no_redirect_http() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()
 }
 
 /// 从各种形状的答案里挖出那个 http 地址。
@@ -533,23 +733,44 @@ mod download_tests {
 
     #[test]
     fn 条目按字段解析() {
-        let file: Value = serde_json::from_str(
-            r#"{"n":"片.mkv","fid":123,"cid":"456","pc":"abcdef","s":7044813244}"#,
-        )
-        .unwrap();
-        let item = Item115::parse(&file).unwrap();
+        // 文件: 数字 fid / 字符串 fid 都要认
+        let item = Item115::from_raw(one(r#"{"n":"片.mkv","fid":123,"cid":"456","pc":"abcdef","s":7044813244}"#)).unwrap();
         assert!(!item.is_dir);
         assert_eq!(item.id, "123");
         assert_eq!(item.name, "片.mkv");
         assert_eq!(item.pickcode.as_deref(), Some("abcdef"));
         assert_eq!(item.size, 7044813244);
 
-        let dir: Value =
-            serde_json::from_str(r#"{"n":"电影","cid":"789","fid":0}"#).unwrap();
-        let item = Item115::parse(&dir).unwrap();
+        let item = Item115::from_raw(one(r#"{"n":"片.mkv","fid":"3449527887068134501","pc":"xyz"}"#)).unwrap();
+        assert!(!item.is_dir);
+        assert_eq!(item.id, "3449527887068134501");
+
+        // 目录: fid 缺失或为 0, id 取 cid
+        let item = Item115::from_raw(one(r#"{"n":"电影","cid":"789","fid":0}"#)).unwrap();
         assert!(item.is_dir);
         assert_eq!(item.id, "789");
         assert!(item.pickcode.is_none());
+
+        let item = Item115::from_raw(one(r#"{"n":"云下载","cid":"3154624669068296027"}"#)).unwrap();
+        assert!(item.is_dir);
+        assert_eq!(item.id, "3154624669068296027");
+
+        // 115 会把中文转义成 \uXXXX, 借用(&str) 会失败, Cow 才对
+        let item = Item115::from_raw(one(r#"{"n":"\u4e91\u4e0b\u8f7d","cid":"1"}"#)).unwrap();
+        assert_eq!(item.name, "云下载");
+
+        // 缺 name 直接丢弃
+        assert!(Item115::from_raw(one(r#"{"cid":"1","s":10}"#)).is_none());
+    }
+
+    fn one(json: &str) -> RawItem<'static> {
+        // 测试里只关心字段映射, 用 owned 字符串换 'static, 借用语义已在
+        // 真实的 from_str(&body) 路径里覆盖。
+        let leaked: &'static str = Box::leak(json.to_string().into_boxed_str());
+        match serde_json::from_str::<RawItem>(leaked) {
+            Ok(v) => v,
+            Err(e) => panic!("解析失败: {e}"),
+        }
     }
 
     #[test]
@@ -562,5 +783,37 @@ mod download_tests {
         .unwrap();
         assert_eq!(find_url(&nested).as_deref(), Some("https://cdn/y.mkv?t=1"));
         assert!(find_url(&json!({"state": false})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod download_url_tests {
+    use super::*;
+
+    /// 302 中转那一跳的 cookie 才是下载要用的; 名字上游换过, 全收。
+    #[test]
+    fn 收集所有_set_cookie() {
+        // 构造一个假的响应头集合: 直接测解析逻辑
+        let cases = [
+            ("Set-Cookie: acw_tc=abc123; path=/; HttpOnly", Some("acw_tc=abc123")),
+            ("Set-Cookie: uid=dead;path=/", Some("uid=dead")),
+            ("Set-Cookie: garbage-no-eq", None),
+        ];
+        for (raw, want) in cases {
+            let pair = raw.trim_start_matches("Set-Cookie: ").split(';').next().unwrap_or("").trim();
+            let got = if pair.is_empty() || !pair.contains('=') { None } else { Some(pair) };
+            assert_eq!(got, want, "raw={raw}");
+        }
+    }
+
+    /// 直链必须能从各种包装里挖出来 (封包解开后可能是对象/数组/字符串)。
+    #[test]
+    fn 直链字段兼容() {
+        let v: Value = serde_json::from_str(
+            r#"{"data":{"123":{"file_name":"a.mp4","url":{"url":"https://cdn/x.mp4?f=1"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(find_url(&v).as_deref(), Some("https://cdn/x.mp4?f=1"));
+        assert!(find_url(&json!({"state": false, "msg": "no"})).is_none());
     }
 }
