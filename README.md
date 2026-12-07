@@ -162,8 +162,8 @@ driver::recyclebin_clean(&client, &[rid], "159357").await?;   // 彻底删除，
 
 和 Python 的 [p115client](https://pypi.org/project/p115client/) 做过一轮同机对比
 （同一账号、同一网络、串行 + 间隔 ≥1.1s，未触发风控）。完整数据与复现脚本见
-[`bench/RESULTS.md`](bench/RESULTS.md)、[`bench/OPT.md`](bench/OPT.md)、
-[`bench/DL.md`](bench/DL.md)。
+[`bench/RESULTS.md`](https://github.com/dydydd/driver115/blob/main/bench/RESULTS.md)、[`bench/OPT.md`](https://github.com/dydydd/driver115/blob/main/bench/OPT.md)、
+[`bench/DL.md`](https://github.com/dydydd/driver115/blob/main/bench/DL.md)。
 
 环境：Rust 1.99.1（`--release`）+ reqwest/rustls；Python 3.12.16 + p115client 0.0.9 +
 orjson + pycryptodome。
@@ -206,7 +206,7 @@ AES 解密的 6–9× 已排除常见误判：`have_aes_ni()` 为 1、装不装 
 MD5 与 JSON 两项曾一度落后，原因是 `format!("{:x}")` 占 MD5 耗时的 64%、
 以及先把响应解析成 `serde_json::Value` 再取字段。已改为栈缓冲写 hex 和
 类型化 `RawItem` + `Cow` 借用（115 会把中文转义成 `\uXXXX`，所以不能用 `&str`），
-详见 [`bench/OPT.md`](bench/OPT.md)。
+详见 [`bench/OPT.md`](https://github.com/dydydd/driver115/blob/main/bench/OPT.md)。
 
 ### 0.2.1 修掉的性能问题
 
@@ -218,7 +218,7 @@ MD5 与 JSON 两项曾一度落后，原因是 `format!("{:x}")` 占 MD5 耗时�
 | 旧（GET 先） | 418 ms | 565 ms | 2234 ms | 686 ms |
 | 新（proapi 先） | 405 ms | 493 ms | 693 ms | 97 ms |
 
-中位数省 13%，尾部抖动从 2234 ms 降到 693 ms、标准差 686→97。详见 [`bench/DL.md`](bench/DL.md)。
+中位数省 13%，尾部抖动从 2234 ms 降到 693 ms、标准差 686→97。详见 [`bench/DL.md`](https://github.com/dydydd/driver115/blob/main/bench/DL.md)。
 
 ## 代码结构
 
